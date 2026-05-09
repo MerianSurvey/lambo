@@ -5,7 +5,7 @@ import lsst.afw.table
 import lsst.meas.algorithms
 import lsst.pex.exceptions
 import lsst.meas.extensions.gaap
-from functools import partial
+# from functools import partial
 from itertools import product
 import traceback
 import sys
@@ -23,16 +23,16 @@ import lsst.daf.butler as dafButler
 
 
 def runGaap(patch, tract=9813, bands='gri', hsc_type='w_2022_40', logger=None, filter_jobs=None, 
-            repo='/projects/MERIAN/repo/', mer_band = "N708"):
+            repo1='/projects/MERIAN/repo/', repo2="/scratch/gpfs/MERIAN/repo/main/", mer_band = "N708"):
     old_patches = [name for name in os.listdir(
-        f"{repo}/S20A/deepCoadd_calexp/{tract}/")]
+        f"{repo1}/S20A/deepCoadd_calexp/{tract}/")]
     new_patches = [int(name[0]) + int(name[2]) * 9 for name in old_patches]
 
     print("Starting butler")
-    merian_butler = dafButler.Butler("/projects/MERIAN/repo")
+    merian_butler = dafButler.Butler("/scratch/gpfs/MERIAN/repo/main/")
     merian_patches = findReducedPatches(tract, band=mer_band)
     common_patches = np.intersect1d(new_patches, merian_patches)
-    logger.info(
+    print(
         f'In tract = {tract}, there are {len(common_patches)} common patches')
         
     try:
@@ -47,23 +47,23 @@ def runGaap(patch, tract=9813, bands='gri', hsc_type='w_2022_40', logger=None, f
 
         if hsc_type == 'S20A':
             gaap = GaapTask(tract, patch, bands, hsc_type='S20A',
-                            repo=repo,
+                            repo=repo1,
                             collections='S20A/deepCoadd_calexp',
                             logger=logger, merian_butler=merian_butler)
         elif hsc_type == 'w_2022_40':
             gaap = GaapTask(tract, patch, bands, hsc_type='w_2022_40',
-                            repo=repo,
+                            repo=repo1,
                             collections='HSC/runs/RC2/w_2022_40/DM-36151',
                             logger=logger)
         elif hsc_type == 'w_2022_04':
             gaap = GaapTask(tract, patch, bands, hsc_type='w_2022_04',
-                            repo=repo,
+                            repo=repo1,
                             collections='HSC/runs/RC2/w_2022_04/DM-33402',
                             logger=logger)
 
         gaap.load_merian_reference(band=mer_band,
                                    repo='/projects/MERIAN/repo/',
-                                   collections='DECam/runs/merian/dr1_wide'
+                                   collections='DECam/runs/merian_dr2/cosmos_test_step3_retry_makeup_4'
                                    )
         del merian_butler
         gaap.setDefaultMeasureConfig()

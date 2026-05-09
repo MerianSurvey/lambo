@@ -144,7 +144,7 @@ class GaapTask(object):
             self.bands = foundbands
 
     def load_merian_reference(self, band='N708', repo='/projects/MERIAN/repo/',
-                              collections='DECam/runs/merian/dr1_wide', range=None):
+                              collections='DECam/runs/merian_dr2/cosmos_test_step3_retry_makeup_4', range=None):
         """
         Load Merian data as reference for forced photometry.
         We use the scarlet footprint from Merian.
@@ -183,7 +183,7 @@ class GaapTask(object):
         )
         self.refCatInBand = self.merian_butler.get(
             'deepCoadd_meas',
-            collections='DECam/runs/merian/dr1_wide',
+            collections='DECam/runs/merian_dr2/cosmos_test_step3_retry_makeup_4',
             dataId=self.merian.dataId,
             instrument='DECam',
         )
@@ -206,7 +206,7 @@ class GaapTask(object):
         # We use the scarlet model data to get the footprint
         self.footprintCatInBand = self.merian_butler.get(
             'deepCoadd_scarletModelData',
-            collections='DECam/runs/merian/dr1_wide',
+            collections='DECam/runs/merian_dr2/cosmos_test_step3_retry_makeup_4',
             dataId=self.merian.dataId,
             instrument='DECam',
         )
@@ -452,7 +452,7 @@ def consolidateObjectTables(patches, tract=9813, hsc_type='S20A', repo='/project
 
     if len(patches) == 0:
 
-        output_collection = "DECam/runs/merian/dr1_wide"
+        output_collection = "DECam/runs/merian_dr2/cosmos_test_step3_retry_makeup_4"
         skymap = "hsc_rings_v1"
         patches = findReducedPatches(tract, band="N708", output_collection=output_collection, skymap=skymap)
 
@@ -467,7 +467,7 @@ def consolidateObjectTables(patches, tract=9813, hsc_type='S20A', repo='/project
     return vstack(cats)
 
 
-def consolidateMerianCats(patches, tract=9813, collections='DECam/runs/merian/dr1_wide'):
+def consolidateMerianCats(patches, tract=9813, collections='DECam/runs/merian_dr2/cosmos_test_step3_retry_makeup_4'):
     """
     Concatenate Merian catalogs in multiple patches.
 
