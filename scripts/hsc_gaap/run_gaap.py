@@ -8,7 +8,6 @@ import lsst.meas.extensions.gaap
 from functools import partial
 from itertools import product
 import traceback
-import fire
 import sys
 import os
 import gc
@@ -206,8 +205,8 @@ def matchBlendedness(tract, patch_cols, patch_rows, repo='/projects/MERIAN/repo/
 
 
 
-if __name__ == '__main__':
-    fire.Fire(runGaapRowColumn)
+# if __name__ == '__main__':
+    # fire.Fire(runGaapRowColumn)
 
 
 ########## S20A ##########
