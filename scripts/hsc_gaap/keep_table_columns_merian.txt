@@ -9,9 +9,12 @@ detect_isDeblendedModelSource
 detect_isPatchInner
 detect_isTractInner
 merge_peak_sky
-deblend_skipped
+# DR2 port fix: the new stack restructured the deblend metadata.
+#   deblend_skipped -> dropped: its closest analogue, detect_isDeblendedModelSource
+#     (True = row was modeled by the deblender), is already kept above
+#   deblend_nChild  -> deblend_blendNChild (number of children in this row's blend)
 parentObjectId
-deblend_nChild
+deblend_blendNChild
 N708_gaap1p0Flux
 N708_gaap1p0FluxErr
 N708_gaap1p5Flux
@@ -38,6 +41,12 @@ N708_pixelFlags_saturatedCenter
 N708_pixelFlags_suspect
 N708_pixelFlags_suspectCenter
 N708_centroid_flag
+# DR2 port fix (2026-09-09): the published DR1 catalogs carry these N708 columns
+# although the committed keep-list never listed them (PORTING_NOTES.md problem 6);
+# the published catalog is taken as authoritative, so they are restored here.
+N708_psfFlux
+N708_psfFluxErr
+N708_extendedness
 N540_gaap1p0Flux
 N540_gaap1p0FluxErr
 N540_gaap1p5Flux
@@ -64,3 +73,9 @@ N540_pixelFlags_saturatedCenter
 N540_pixelFlags_suspect
 N540_pixelFlags_suspectCenter
 N540_centroid_flag
+# DR2 port fix (2026-09-09): the published DR1 catalogs carry these N540 columns
+# although the committed keep-list never listed them (PORTING_NOTES.md problem 6);
+# the published catalog is taken as authoritative, so they are restored here.
+N540_psfFlux
+N540_psfFluxErr
+N540_extendedness
