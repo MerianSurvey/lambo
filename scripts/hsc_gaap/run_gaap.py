@@ -23,14 +23,18 @@ import lsst.daf.butler as dafButler
 
 
 def runGaap(patch, tract=9813, bands='gri', hsc_type='w_2022_40', logger=None, filter_jobs=None, 
-            repo1='/projects/MERIAN/repo/', repo2="/scratch/gpfs/MERIAN/repo/main/", mer_band = "N708"):
+            repo1='/projects/MERIAN/repo/', repo2="/scratch/gpfs/MERIAN/repo/main/", mer_band = "N708",
+            merian_collections='DECam/runs/merian_dr2/cosmos_test_step3_retry_makeup_4',
+            scarlet_dataset='deepCoadd_scarletModelData', ref_range=None,
+            raise_on_error=True,
+            functor_file=os.path.join(os.getenv('LAMBO_HOME'), 'lambo/scripts/hsc_gaap/Object.yaml')):
     old_patches = [name for name in os.listdir(
         f"{repo1}/S20A/deepCoadd_calexp/{tract}/")]
     new_patches = [int(name[0]) + int(name[2]) * 9 for name in old_patches]
 
     print("Starting butler")
     merian_butler = dafButler.Butler("/scratch/gpfs/MERIAN/repo/main/")
-    merian_patches = findReducedPatches(tract, band=mer_band)
+    merian_patches = findReducedPatches(tract, band=mer_band, output_collection=merian_collections, scarlet_dataset=scarlet_dataset)
     common_patches = np.intersect1d(new_patches, merian_patches)
     print(
         f'In tract = {tract}, there are {len(common_patches)} common patches')
@@ -62,8 +66,10 @@ def runGaap(patch, tract=9813, bands='gri', hsc_type='w_2022_40', logger=None, f
                             logger=logger)
 
         gaap.load_merian_reference(band=mer_band,
-                                   repo='/projects/MERIAN/repo/',
-                                   collections='DECam/runs/merian_dr2/cosmos_test_step3_retry_makeup_4'
+                                   repo=repo2,
+                                   collections=merian_collections,
+                                   range=ref_range,
+                                   scarlet_dataset=scarlet_dataset,
                                    )
         del merian_butler
         gaap.setDefaultMeasureConfig()
@@ -76,8 +82,7 @@ def runGaap(patch, tract=9813, bands='gri', hsc_type='w_2022_40', logger=None, f
         gaap.runAll(filter_pool)
         print(f'BANDS WRITING TO CATALOG: {gaap.bands}')
         gaap.writeObjectTable()
-        gaap.transformObjectCatalog(
-            functorFile=os.path.join(os.getenv('LAMBO_HOME'), 'lambo/scripts/hsc_gaap/Object.yaml'))
+        gaap.transformObjectCatalog(functorFile=functor_file)
         gaap.saveObjectTable()
 
         if logger is not None:
@@ -89,6 +94,11 @@ def runGaap(patch, tract=9813, bands='gri', hsc_type='w_2022_40', logger=None, f
     except Exception as e:
         print('ERROR:', e)
         print(traceback.format_exc())
+        # Failures used to be swallowed here (process exits 0 even on total failure),
+        # which silently produced empty runs. Re-raise by default; batch drivers that
+        # want keep-going semantics can pass raise_on_error=False.
+        if raise_on_error:
+            raise
 
 
 def runGaapRowColumn(tract, patch_cols, patch_rows, bands='grizy', patch_jobs=5, filter_jobs=None, 

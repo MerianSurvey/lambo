@@ -4,7 +4,8 @@ import glob
 import os, sys
 
 
-def findReducedPatches(tract, band="N708", output_collection='DECam/runs/merian_dr2/cosmos_test_step3_retry_makeup_4', skymap='hsc_rings_v1'):
+def findReducedPatches(tract, band="N708", output_collection='DECam/runs/merian_dr2/cosmos_test_step3_retry_makeup_4', skymap='hsc_rings_v1',
+                       scarlet_dataset='deepCoadd_scarletModelData'):
         """Returns all merian patches for a given tract that have the necessary data products to run gaap"""
 
         print("Starting butler in findReducedPatches")
@@ -20,7 +21,7 @@ def findReducedPatches(tract, band="N708", output_collection='DECam/runs/merian_
                 dataId=dataId, collections=output_collection,
                 skymap=skymap)])
 
-        deepCoadd_scarletModelData_patches = set([item.dataId["patch"] for item in butler.registry.queryDatasets('deepCoadd_scarletModelData', 
+        deepCoadd_scarletModelData_patches = set([item.dataId["patch"] for item in butler.registry.queryDatasets(scarlet_dataset, 
                 dataId=dataId, collections=output_collection,
                 skymap=skymap)])
 
