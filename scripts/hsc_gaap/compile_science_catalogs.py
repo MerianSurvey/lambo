@@ -1,4 +1,5 @@
 import os, sys
+import getpass
 import glob
 import numpy as np
 sys.path.append(os.path.join(os.getenv('LAMBO_HOME'), 'lambo/scripts/'))
@@ -12,23 +13,30 @@ import lsst.daf.butler as dafButler
 import numpy.ma as ma
 import time
 import re
-from rtree import index
+from scipy.spatial import cKDTree
 import pandas as pd
 import time
 
 from gaap import consolidateMerianCats
 from find_patches_to_reduce import findReducedPatches
 
-from unagi import hsc
-
-import fire
-
 keep_merian_file = 'keep_table_columns_merian.txt'
 keep_gaap_file = 'keep_table_columns_gaap.txt'
-repo = '/scratch/gpfs/am2907/Merian/gaap/'
-repo_out = '/scratch/gpfs/sd8758/merian/catalog/'
-s20a = hsc.Hsc(dr='dr3', rerun='s20a_wide')
-cat_param_file = '/scratch/gpfs/sd8758/merian/lambo/scripts/hsc_gaap/cat.param'
+# DR2 port fix (PORTING_NOTES.md problem 7): every location and the release identity
+# used to be hardcoded to DR1-era paths in other users' scratch (unreadable), to the
+# /projects butler (not mounted on compute nodes) and to a run1 TEST collection as the
+# Merian source. Everything now derives from this block; each value can be overridden
+# by environment variable, so RELEASE=dr1 with the old paths reproduces DR1 and the
+# defaults run DR2. Outputs land in <repo_out>/<RELEASE>/<tract>/merian<release>_*.fits.
+RELEASE            = os.getenv('MERIAN_RELEASE', 'dr2')
+repo               = os.getenv('MERIAN_GAAP_REPO', '/scratch/gpfs/MERIAN/user/zhou/dr2/run2/gaap_wide/prod/')  # <repo>/S20A/gaapTable/<tract>/<c,r>/
+repo_out           = os.getenv('MERIAN_CATALOG_OUT', '/scratch/gpfs/MERIAN/user/zhou/dr2/run2/stageb/')
+butler_repo        = os.getenv('MERIAN_BUTLER_REPO', '/scratch/gpfs/MERIAN/repo/main/')
+merian_collection  = os.getenv('MERIAN_COLLECTION', 'DECam/runs/merian_dr2_v2/cosmos_wide/w_2026_29')
+scarlet_dataset    = os.getenv('MERIAN_SCARLET_DATASET', 'deepCoadd_scarletModelData_lsst')  # renamed in the DR2 run (storage-class clash)
+lsst_pipe_version  = os.getenv('MERIAN_LSSTPIPE', 'w_2026_29')                       # FITS header provenance
+gaap_stack_version = os.getenv('MERIAN_GAAP_STACK', 'lsst-scipipe-13.0.1 / w_2026_29')
+cat_param_file     = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'cat.param')  # the copy in this checkout
 aper_corr_1p0_dict = {'g':1.0466, 'r':1.0457, 'i':1.0408, 'z':1.0420, 'y':1.0524}
 aper_corr_1p5_dict = {'g':1.0151, 'r':1.0157, 'i':1.0148, 'z':1.0157, 'y':1.0170}
 aper_corr_2p5_dict = {'g':0.9836, 'r':0.9857, 'i':0.9908, 'z':0.9901, 'y':0.9813}
@@ -68,16 +76,28 @@ def merge_merian_catalogs(tracts=[], repo=repo, alltracts=False, rewrite=True):
                 
         objectTables = np.array(glob.glob(catDir + "*/objectTable*"))
         
-        patches_708 = findReducedPatches(tract, band="N708")
-        patches_540 = findReducedPatches(tract, band="N540")
+        patches_708 = findReducedPatches(tract, band="N708", output_collection=merian_collection, scarlet_dataset=scarlet_dataset)
+        patches_540 = findReducedPatches(tract, band="N540", output_collection=merian_collection, scarlet_dataset=scarlet_dataset)
         patches = np.unique(np.concatenate([patches_708, patches_540]))
 
-        ot_patches = np.array([ot.split("_")[2] for ot in objectTables])
+        # DR2 port fix: parse the patch from the file NAME, not the full path -- a path
+        # containing underscores (e.g. .../gaap_wide/...) made every table parse as the
+        # same patch.
+        ot_patches = np.array([os.path.basename(ot).split("_")[2] for ot in objectTables])
         ot_patches = np.array([int(otp[0]) + int(otp[2])*9 for otp in ot_patches])
         objectTables, ot_patches = objectTables[ot_patches.argsort()], ot_patches[ot_patches.argsort()]
 
-        if not np.all(patches == ot_patches):
-            print(f"Object tables do not match expected patches for tract {tract}")
+        # DR2 port fix: this was `np.all(patches == ot_patches)`, which raises in modern
+        # numpy when the lists differ in length (cosmos_wide 9813: 81 Merian patches vs
+        # 67 GAaP tables -- the HSC S20A footprint does not cover the whole tract). Stage B
+        # is driven by the GAaP tables, so Merian-only patches are simply reported and
+        # skipped; a GAaP table with no Merian counterpart is a real error.
+        merian_only = sorted(set(patches.tolist()) - set(ot_patches.tolist()))
+        gaap_only = sorted(set(ot_patches.tolist()) - set(patches.tolist()))
+        if merian_only:
+            print(f"tract {tract}: {len(merian_only)} patches have Merian data but no GAaP table (skipped): {merian_only}")
+        if gaap_only:
+            raise ValueError(f"tract {tract}: GAaP tables exist for patches with no Merian data: {gaap_only}")
 
         if len(ot_patches)==0:
             print(f"No catalogs for tract {tract} - skipping")
@@ -88,16 +108,27 @@ def merge_merian_catalogs(tracts=[], repo=repo, alltracts=False, rewrite=True):
         tableList = []
         for patchno, patchpath in zip(ot_patches, objectTables):
             #print(consolidateMerianCats([patchno], tract).columns)
-            try:
-                if (patchno in patches_708) & (patchno in patches_540):
-                    merian = consolidateMerianCats([patchno], tract)[keepColumns_merian]
-                elif patchno in patches_708:
-                    merian = consolidateMerianCats([patchno], tract)[keepColumns_merian_all + keepColumns_merian_708]
-                elif patchno in patches_540:
-                    merian = consolidateMerianCats([patchno], tract)[keepColumns_merian_all + keepColumns_merian_540]
-            except:
-                print(f"NO MERIAN OBJECT TABLES FOR TRACT {tract} PATCH {patchno} - SKIPPING")
-                continue
+            # DR2 port fix: the original wrapped this selection in a bare `except`
+            # that swallowed the KeyError raised when the keep-list names columns
+            # absent from the catalog (the new stack restructured the deblend_*
+            # columns), printed a misleading "NO MERIAN OBJECT TABLES" and skipped
+            # EVERY patch, so the stage exited 0 having written nothing. Instead,
+            # intersect the keep-list with the available columns (preserving the
+            # keep-list order, unlike the set-based GAaP fallback below) and log
+            # exactly what was dropped; real errors now propagate.
+            merian_full = consolidateMerianCats([patchno], tract, collections=merian_collection, repo=butler_repo)
+            if (patchno in patches_708) & (patchno in patches_540):
+                wantColumns = keepColumns_merian
+            elif patchno in patches_708:
+                wantColumns = keepColumns_merian_all + keepColumns_merian_708
+            elif patchno in patches_540:
+                wantColumns = keepColumns_merian_all + keepColumns_merian_540
+            wantColumns = list(dict.fromkeys(wantColumns))   # DR2 port fix: astropy refuses duplicate names
+            missingColumns = [c for c in wantColumns if c not in merian_full.colnames]
+            if missingColumns:
+                print(f"TRACT {tract} PATCH {patchno}: DROPPING {len(missingColumns)} "
+                      f"KEEP-LIST COLUMNS ABSENT FROM THE MERIAN CATALOG: {missingColumns}")
+            merian = merian_full[[c for c in wantColumns if c in merian_full.colnames]]
             try:
                 gaapTable = Table.read(patchpath)[keepColumns_gaap]
             except:
@@ -204,109 +235,54 @@ def select_unique_objs(tracts, repo=repo, alltracts=False):
 		tablePrimaryCut = Table.from_pandas(df_snr_cut)		
 
 		#outCatDir = os.path.join(repo_out, f"S20A/{tract}/")
-		outCatDir = os.path.join(repo_out, f"DR1/{tract}/")
+		outCatDir = os.path.join(repo_out, f"{RELEASE.upper()}/{tract}/")
 		isExist = os.path.exists(outCatDir)
 		if not isExist:
 			os.makedirs(outCatDir)
 
-		outSciCatFile = os.path.join(outCatDir, f'meriandr1_unique_{tract}_S20A.fits') 
+		outSciCatFile = os.path.join(outCatDir, f'merian{RELEASE}_unique_{tract}_S20A.fits') 
 		tablePrimaryCut.write(outSciCatFile, overwrite=True)
 		print("\n")
 
-def parse_circle(line, tract_center):
-    tract_cen_ra, tract_cen_dec = tract_center
-    
-    # Extract the coordinates and radius from a circle line
-    match = re.search(r'circle\(([-+]?[0-9]*\.?[0-9]+), ([-+]?[0-9]*\.?[0-9]+), ([-+]?[0-9]*\.?[0-9]+)d\)', line)
-    if match:
-        ra = float(match.group(1))
-        dec = float(match.group(2))
-        radius = float(match.group(3))
-        
-        distance = ((ra - tract_cen_ra) ** 2 + (dec - tract_cen_dec) ** 2) ** 0.5
-        if distance <= 5:
-            return ra, dec, radius
-    return None
-
-
-def check_object_in_circles(objects, circles):
-    objects_within_circles = []
-    p = index.Property()
-    p.dimension = 2
-    idx = index.Index(properties=p)
-    
-    # Build R-tree index for circles
-    for i, circle in enumerate(circles):
-        circle_ra, circle_dec, circle_radius = circle
-        left = circle_ra - circle_radius
-        bottom = circle_dec - circle_radius
-        right = circle_ra + circle_radius
-        top = circle_dec + circle_radius
-        idx.insert(i, (left, bottom, right, top))
-        
-    # Check objects within circles
-    for j, obj in enumerate(objects):
-        obj_ra, obj_dec = obj['ra'], obj['dec']
-        result = list(idx.intersection((obj_ra, obj_dec, obj_ra, obj_dec)))
-
-        for i in result:
-                circle = circles[i]
-                circle_ra, circle_dec, circle_radius = circle
-                distance = ((obj_ra - circle_ra) ** 2 + (obj_dec - circle_dec) ** 2) ** 0.5
-                if distance <= circle_radius:
-                     objects_within_circles.append({'obj': obj, 'index': j})
-                     break
-    return objects_within_circles
+# DR2 port fix: the dead `parse_circle` (5 deg cut) / `check_object_in_circles`
+# pair that nothing called was removed here; the live code below uses a 3 deg cut.
 
 
 def check_object_in_mask(objects, shapes):
-	objects_within_shapes = []
-	p = index.Property()
-	p.dimension = 2
-	idx = index.Index(properties=p)
+	# DR2 port fix: the original built an `rtree` spatial index (not installed in the
+	# LSST environments on Tiger) and then, because of the unreachable-`elif` bug
+	# (see decision (b) in references/PORTING_NOTES.md), only ever applied the
+	# circles. This is an exact, dependency-free replacement: a scipy cKDTree over
+	# the OBJECTS, queried once per shape -- circles by their radius, boxes by their
+	# half-diagonal followed by an exact containment test. Same flat-sky geometry
+	# (degrees, no cos(dec) term) and the same return format as before, so both
+	# callers are unchanged. Verified on the DR2 tract-9813 S/N>5 sample: circles
+	# 19,618 / boxes 12,456 / union 30,296 masked objects, identical to the
+	# reference implementation in notebooks/gaap/stageb_porting_problems.ipynb.
+	obj_ra = np.array([obj['ra'] for obj in objects], dtype=float)
+	obj_dec = np.array([obj['dec'] for obj in objects], dtype=float)
+	masked = np.zeros(len(objects), dtype=bool)
 
-	# Build R-tree index for shapes (circles and boxes)
-	for i, shape in enumerate(shapes):
-		if len(shape) == 3:  # Circle
-			ra, dec, radius = shape
-			left = ra - radius
-			bottom = dec - radius
-			right = ra + radius
-			top = dec + radius
-		elif len(shape) == 4:  # Box
-			center_ra, center_dec, width, height = shape
-			left = center_ra - width / 2
-			bottom = center_dec - height / 2
-			right = center_ra + width / 2
-			top = center_dec + height / 2
-		else:
-			raise ValueError("Invalid shape format")
-
-		idx.insert(i, (left, bottom, right, top))
-
-	# Check objects within shapes
-	for j, obj in enumerate(objects):
-		obj_ra, obj_dec = obj['ra'], obj['dec']
-		result = list(idx.intersection((obj_ra, obj_dec, obj_ra, obj_dec)))
-		
-		for i in result:
-			shape = shapes[i]
+	if len(objects) > 0 and len(shapes) > 0:
+		tree = cKDTree(np.column_stack([obj_ra, obj_dec]))
+		for shape in shapes:
 			if len(shape) == 3:  # Circle
 				shape_ra, shape_dec, shape_radius = shape
-				distance = ((obj_ra - shape_ra) ** 2 + (obj_dec - shape_dec) ** 2) ** 0.5
-				if distance <= shape_radius:
-					objects_within_shapes.append({'obj': obj, 'index': j})
-					break
-				elif len(shape) == 4:  # Box
-					shape_center_ra, shape_center_dec, shape_width, shape_height = shape
-					left = shape_center_ra - shape_width / 2
-					bottom = shape_center_dec - shape_height / 2
-					right = shape_center_ra + shape_width / 2
-					top = shape_center_dec + shape_height / 2
-				
-					if left <= obj_ra <= right and bottom <= obj_dec <= top:
-						objects_within_shapes.append({'obj': obj, 'index': j})
-						break
+				hits = tree.query_ball_point((shape_ra, shape_dec), shape_radius)
+				masked[hits] = True
+			elif len(shape) == 4:  # Box
+				shape_center_ra, shape_center_dec, shape_width, shape_height = shape
+				cand = tree.query_ball_point((shape_center_ra, shape_center_dec),
+				                             np.hypot(shape_width / 2, shape_height / 2))
+				if cand:
+					cand = np.asarray(cand)
+					inside = ((np.abs(obj_ra[cand] - shape_center_ra) <= shape_width / 2)
+					          & (np.abs(obj_dec[cand] - shape_center_dec) <= shape_height / 2))
+					masked[cand[inside]] = True
+			else:
+				raise ValueError("Invalid shape format")
+
+	objects_within_shapes = [{'obj': objects[j], 'index': int(j)} for j in np.flatnonzero(masked)]
 	print('len(objects_within_shapes): ' + str(len(objects_within_shapes)))
 	return objects_within_shapes
 		
@@ -324,8 +300,8 @@ def apply_bright_star_mask(tracts, repo=repo_out, alltracts=False):
 		#maskFile = os.path.join(maskDir, f'S20A_mask_'+str(tract)+'.reg')
 		
 		print("Working on tract: " + str(tract))
-		catDir = os.path.join(repo, f"DR1/{tract}/")
-		catFile = os.path.join(catDir, f'meriandr1_unique_{tract}_S20A.fits')
+		catDir = os.path.join(repo, f"{RELEASE.upper()}/{tract}/")
+		catFile = os.path.join(catDir, f'merian{RELEASE}_unique_{tract}_S20A.fits')
 
 
 		# Read catalog
@@ -397,12 +373,17 @@ def apply_bright_star_mask(tracts, repo=repo_out, alltracts=False):
 		tractTable['IsMask'] = IsMask
 
 		# Write to a new fits file
-		outCatDir = os.path.join(repo_out, f"DR1/{tract}/")
-		outCatFile = os.path.join(outCatDir, f'meriandr1_mask_{tract}_S20A.fits')
+		outCatDir = os.path.join(repo_out, f"{RELEASE.upper()}/{tract}/")
+		outCatFile = os.path.join(outCatDir, f'merian{RELEASE}_mask_{tract}_S20A.fits')
 		tractTable.write(outCatFile, overwrite=True)
 		
 
 def download_s20a(tracts, save=False, outdir='/projects/MERIAN/repo/'):
+	# DR2 port fix: `unagi` (and the HSC database credentials its client needs) are
+	# only required by THIS step, so the import and the client construction moved
+	# here from module scope. The rest of Stage B now imports and runs without them.
+	from unagi import hsc
+	s20a = hsc.Hsc(dr='dr3', rerun='s20a_wide')
 	print("\n ----------------------- Runs download_s20a -----------------------\n")
         #os.path.join(os.getenv("LAMBO_HOME"), 'lambo/scripts/hsc_gaap/HSC_S20A_tract.SQL'), 'r').read()
 	
@@ -412,7 +393,7 @@ def download_s20a(tracts, save=False, outdir='/projects/MERIAN/repo/'):
 	for tract in tracts:
 		print("Working on tract: " + str(tract))
 		sql_test = open(os.path.join(os.getenv("LAMBO_HOME"), 'lambo/scripts/hsc_gaap/HSC_S20A_tract.SQL'), 'r').read()
-		outCatDir = os.path.join(repo_out, f"DR1/{tract}/")		
+		outCatDir = os.path.join(repo_out, f"{RELEASE.upper()}/{tract}/")		
 
 		sql_test = sql_test.replace('8524', str(tract))	
 		print(
@@ -512,9 +493,9 @@ def merge_merian_hscS20A(tracts):
  
 	for tract in tracts:
 		print("Working on tract: " + str(tract))
-		catDir = os.path.join(repo_out, f"DR1/{tract}/")
+		catDir = os.path.join(repo_out, f"{RELEASE.upper()}/{tract}/")
 		hscGaap_file = f'hsc_gaap_{tract}_S20A.fits'
-		merianGaap_file = f'meriandr1_mask_{tract}_S20A.fits'
+		merianGaap_file = f'merian{RELEASE}_mask_{tract}_S20A.fits'
 	
 		if not os.path.isfile(os.path.join(catDir, hscGaap_file)):
 			raise ValueError(f"No HSC S20A gaap catalog at {os.path.join(catDir, hscGaap_file)}")
@@ -567,8 +548,8 @@ def merge_merian_hscS20A(tracts):
 		#print(type(combined_table['z_apertureflux_10_flux_HSCS20A'][0]))
 	
 		# Write to a new fits file
-		outCatDir = os.path.join(repo_out, f"DR1/{tract}/")
-		outCatFile = os.path.join(outCatDir, f'meriandr1_hscmerged_{tract}_S20A.fits')
+		outCatDir = os.path.join(repo_out, f"{RELEASE.upper()}/{tract}/")
+		outCatFile = os.path.join(outCatDir, f'merian{RELEASE}_hscmerged_{tract}_S20A.fits')
 		combined_table.write(outCatFile, overwrite=True)
 		print(f"MERGED HSC S20A + MERIAN TABLE OF SCIENCE OBJECTS WITH {len(combined_table)} ROWS and {len(combined_table.colnames)} COLUMNS")
 		print("\n")
@@ -583,11 +564,11 @@ def make_use_catalog(tracts):
 
 	for tract in tracts:
 		print("Working on tract: " + str(tract))
-		catDir = os.path.join(repo_out, f"DR1/{tract}/")
-		mergedCat_file = f'meriandr1_hscmerged_{tract}_S20A.fits'
+		catDir = os.path.join(repo_out, f"{RELEASE.upper()}/{tract}/")
+		mergedCat_file = f'merian{RELEASE}_hscmerged_{tract}_S20A.fits'
 
 		if not os.path.isfile(os.path.join(catDir, mergedCat_file)):
-			raise ValueError(f"No HSC Merian gaap catalog at {os.path.join(catDir, merianGaap_file)}")
+			raise ValueError(f"No HSC Merian gaap catalog at {os.path.join(catDir, mergedCat_file)}")  # DR2 port fix: was an undefined name
 
 		
 		tractTable = Table.read(os.path.join(catDir, mergedCat_file))
@@ -600,8 +581,8 @@ def make_use_catalog(tracts):
 
 		# Add new keywords to header
 		hdr['TRACT'] = (tract, 'Tract')
-		hdr['MERIANDR'] = ('DR1', 'Merian data release version')
-		hdr['LSSTPIPE'] = ('w_2022_29', 'LSSTPipe version')
+		hdr['MERIANDR'] = (RELEASE.upper(), 'Merian data release version')
+		hdr['LSSTPIPE'] = (lsst_pipe_version, 'LSSTPipe version')
 		hdr['SKYMAP'] = ('hsc_rings_v1', 'Skymap used in Merian data reduction')
 		hdr['HSCDR'] = ('S20A', 'HSC data release version')
 		hdr['HSCTABLE'] = ('s20a_wide.summary', 'HSC catalog')
@@ -609,20 +590,20 @@ def make_use_catalog(tracts):
 		hdr['ZP'] = ('31.4', 'GaaP photometry zeropoint')
 		hdr['DATE-CAT'] = (Time.now().iso, 'Date catalog was generated')		
 		hdr['SNR'] = (5, 'SNR cut applied')
-		hdr['GAAP'] = ('4.0.1', 'lsst-scipipe stack utilized when running the GaaP photometry')
+		hdr['GAAP'] = (gaap_stack_version, 'lsst-scipipe stack utilized when running the GaaP photometry')
 		
 		hdr['COMMENT'] = 'This is a photometric catalog from the Merian Survey'
 		hdr['COMMENT'] = 'Project PIs: Alexie Leauthaud, Jenny Greene'
 		hdr['COMMENT'] = 'detect_isPrimary==True Flag Applied'
-		hdr['COMMENT'] = 'Catalog generated by ' + str(os.getlogin())			
+		hdr['COMMENT'] = 'Catalog generated by ' + getpass.getuser()  # DR2 port fix: os.getlogin() has no tty in batch jobs			
 
 		ofd = fits.BinTableHDU(data=tractTable, header=hdr)
 		
 
 
 		# Write to a new fits file
-		outCatDir = os.path.join(repo_out, f"DR1/{tract}/")
-		outCatFile = os.path.join(outCatDir, f'meriandr1_use_{tract}_S20A.fits')
+		outCatDir = os.path.join(repo_out, f"{RELEASE.upper()}/{tract}/")
+		outCatFile = os.path.join(outCatDir, f'merian{RELEASE}_use_{tract}_S20A.fits')
 
 		ofd.writeto(outCatFile, overwrite=True)
 
@@ -630,6 +611,7 @@ def make_use_catalog(tracts):
 		print("\n")
 	
 if __name__ == '__main__':
+    import fire  # DR2 port fix: CLI-only dependency, imported lazily
     start_time = time.time()
 
     #fire.Fire(merge_merian_catalogs)

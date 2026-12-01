@@ -3,68 +3,33 @@ import time
 import os
 import lsst.meas.base
 import lsst.pex.config
-import lsst.afw.display as afwDisplay
-import lsst.afw.geom as afwGeom
+import lsst.afw.image
 import lsst.afw.table
 import lsst.meas.algorithms
 import lsst.meas.deblender
 import lsst.pex.exceptions
+import lsst.meas.modelfit
 import lsst.meas.extensions.gaap
+import lsst.meas.extensions.convolved
+import lsst.meas.extensions.shapeHSM
+import lsst.meas.extensions.photometryKron
+import lsst.ip.diffim
+import lsst.pipe.base as pipeBase
 
-import lsst.meas.modelfit.psf.psfContinued
-import lsst.meas.modelfit.optimizer.optimizer
-import lsst.meas.modelfit
-import lsst.meas.modelfit.cmodel.cmodelContinued
-import lsst.meas.modelfit.pixelFitRegion.pixelFitRegion
-import lsst.meas.modelfit.cmodel.cmodel
-
-import lsst.meas.base.forcedPhotCoadd
-import lsst.meas.base.catalogCalculation
-import lsst.meas.base.scaledApertureFlux
-import lsst.meas.base.sdssShape
-import lsst.ip.diffim.psfMatch
-import lsst.meas.base.psfFlux
-import lsst.meas.algorithms.subtractBackground
-import lsst.meas.modelfit.psf.psfContinued
-import lsst.meas.base.applyApCorr
-import lsst.meas.base.noiseReplacer
-import lsst.meas.base.blendedness
-import lsst.meas.extensions.convolved.convolved
-import lsst.meas.base.baseMeasurement
-import lsst.meas.extensions.shapeHSM.hsmShapeControl
-import lsst.meas.modelfit.optimizer.optimizer
-import lsst.meas.modelfit
-import lsst.afw.math._warper
-import lsst.meas.base.forcedMeasurement
-import lsst.meas.modelfit.cmodel.cmodelContinued
-import lsst.ip.diffim._dipoleAlgorithms
-import lsst.meas.base.footprintArea
-import lsst.meas.modelfit.priors.priors
-import lsst.meas.base.classification
-import lsst.meas.modelfit.pixelFitRegion.pixelFitRegion
-import lsst.meas.base.localBackground
-import lsst.meas.base.wrappers
-import lsst.meas.extensions.photometryKron.photometryKron
-import lsst.meas.base.pixelFlags
-import lsst.pipe.base.config
-import lsst.meas.extensions.gaap._gaap
-import lsst.meas.extensions.gaap._gaussianizePsf
-import lsst.meas.extensions.shapeHSM.hsmMomentsControl
-import lsst.meas.base.plugins
-import lsst.meas.base.apertureFlux
-import lsst.meas.base.naiveCentroid
-import lsst.meas.base.sdssCentroid
-import lsst.meas.base.peakLikelihoodFlux
-import lsst.meas.modelfit.cmodel.cmodel
-import lsst.meas.base.gaussianFlux
 from lsst.geom import Box2I, Extent2I, Point2I, Point2D
+from lsst.drp.tasks.forcedPhotCoadd import ForcedPhotCoaddTask, ForcedPhotCoaddConfig
+from lsst.pipe.base import InMemoryDatasetHandle
 
 # Write catalog
-from lsst.pipe.tasks.postprocess import WriteObjectTableTask, TransformObjectCatalogTask, TransformObjectCatalogConfig
-from lsst.pipe.tasks.parquetTable import MultilevelParquetTable
+from lsst.pipe.tasks.postprocess import (
+    WriteObjectTableTask,
+    TransformObjectCatalogTask,
+    TransformObjectCatalogConfig,
+)
 from lsst.afw.table import SourceCatalog
 
 import lsst.daf.butler as dafButler
+import pandas as pd
 import astropy.units as u
 from astropy.table import QTable, Table, vstack
 from multiprocessing import Process, Manager
@@ -170,7 +135,7 @@ class GaapTask(object):
                 foundbands += band
         notfoundbands = self.bands.replace(foundbands, "")
 
-        if foundbands == "":       
+        if foundbands == "":
             raise FileNotFoundError(
                 f'File {self.filenames[notfoundbands[0]]} not found for all filters')
         elif foundbands != self.bands:
@@ -179,9 +144,10 @@ class GaapTask(object):
             self.bands = foundbands
 
     def load_merian_reference(self, band='N708', repo='/projects/MERIAN/repo/',
-                              collections='DECam/runs/merian/dr1_wide', range=None):
+                              collections='DECam/runs/merian_dr2/cosmos_test_step3_retry_makeup_4', range=None,
+                              scarlet_dataset='deepCoadd_scarletModelData'):
         """
-        Load Merian data as reference for forced photometry. 
+        Load Merian data as reference for forced photometry.
         We use the scarlet footprint from Merian.
 
         Parameters
@@ -210,12 +176,6 @@ class GaapTask(object):
 
         self.merian.dataId = dict(tract=self.tract, patch=self.patch,
                                   band=band, skymap='hsc_rings_v1')
-        # self.ref_deepCoadd_obj = self.merian_butler.get(
-        #     'deepCoadd_obj',
-        #     collections=self.merian.collections,
-        #     dataId=self.merian.dataId,
-        #     instrument='DECam',
-        # )
         self.refCat = self.merian_butler.get(
             'deepCoadd_ref',
             collections=self.merian.collections,
@@ -224,7 +184,7 @@ class GaapTask(object):
         )
         self.refCatInBand = self.merian_butler.get(
             'deepCoadd_meas',
-            collections='DECam/runs/merian/dr1_wide',
+            collections=self.merian.collections,
             dataId=self.merian.dataId,
             instrument='DECam',
         )
@@ -234,20 +194,26 @@ class GaapTask(object):
             for parent in parents:
                 childrens = np.where(
                     self.refCat['parent'] == self.refCat['id'][parent])[0]
-                temp.extend(self.refCat[childrens[0]:childrens[-1] + 1])
+                if len(childrens) > 0:   # isolated sources have no children
+                    temp.extend(self.refCat[childrens[0]:childrens[-1] + 1])
             self.refCat = temp.copy()
 
             temp = self.refCatInBand[parents[0]:parents[-1] + 1]
             for parent in parents:
                 childrens = np.where(
                     self.refCatInBand['parent'] == self.refCatInBand['id'][parent])[0]
-                temp.extend(self.refCatInBand[childrens[0]:childrens[-1] + 1])
+                if len(childrens) > 0:
+                    temp.extend(self.refCatInBand[childrens[0]:childrens[-1] + 1])
             self.refCatInBand = temp.copy()
 
-        # We use the scarlet model data to get the footprint
+        # We use the scarlet model data to get the footprint.
+        # NOTE: dataset name is configurable because the merian_dr2_v2 runs write it as
+        # 'deepCoadd_scarletModelData_lsst' (storage-class rename vs the old repo type),
+        # and the collection now follows self.merian.collections instead of a hardcoded
+        # run1 collection (which silently read the WRONG models for any other run).
         self.footprintCatInBand = self.merian_butler.get(
-            'deepCoadd_scarletModelData',
-            collections='DECam/runs/merian/dr1_wide',
+            scarlet_dataset,
+            collections=self.merian.collections,
             dataId=self.merian.dataId,
             instrument='DECam',
         )
@@ -277,15 +243,11 @@ class GaapTask(object):
 
     def setDefaultMeasureConfig(self):
         """
-        Set default measurement config for ``lsst.meas.base.ForcedPhotCoaddTask``.
-        For a complete list of the measurement plugins, please see
-        ``/projects/MERIAN/repo/DECam/runs/merian/dr1_wide/20220921T193246Z/forcedPhotCoadd_config``.
+        Set default measurement config for ``ForcedPhotCoaddTask``.
         """
-        measureConfig = lsst.meas.base.ForcedPhotCoaddConfig()
-        measureConfig.footprintDatasetName = 'ScarletModelData'
-        # measureConfig.footprintDatasetName = 'DeblendedFlux'
-        # measureConfig.measurement.doReplaceWithNoise = False
-        
+        measureConfig = ForcedPhotCoaddConfig()
+        measureConfig.footprintDatasetName = 'LsstScarletModelData'
+
         # Add plugins
         measureConfig.measurement.plugins.names.add("base_PsfFlux")
         measureConfig.measurement.plugins.names.add(
@@ -297,26 +259,27 @@ class GaapTask(object):
             'modelfit_DoubleShapeletPsfApprox')
         measureConfig.measurement.plugins.names.add('modelfit_CModel')
 
+        measureConfig.measurement.plugins.names.add("ext_photometryKron_KronFlux")
+        # NOTE (w_2026_29): classification + shapeHSM plugins are single-frame only in
+        # the current stack (absent from the FORCED registry) -- extendedness and HSM
+        # shape columns cannot be produced here and are pruned from Object_w2026.yaml.
+
         measureConfig.measurement.plugins.names.add("ext_gaap_GaapFlux")
         measureConfig.measurement.plugins["ext_gaap_GaapFlux"].doMeasure = True
         measureConfig.measurement.plugins["ext_gaap_GaapFlux"].doPsfPhotometry = True
         measureConfig.measurement.plugins["ext_gaap_GaapFlux"].doOptimalPhotometry = True
         measureConfig.measurement.plugins["ext_gaap_GaapFlux"].sigmas = [
-            0.5, 0.7, 0.8, 0.9, 1.0, 1.2, 1.4, 1.5, 2.0, 2.5, 3.5]
-        
-        # Date: 2023-12-03
-        # Add slots (aliases) to point "slot_psfFlux" to "base_PsfFlux"
-        # "slot_psfFlux" is actually used when writing the object table
+            0.5, 0.7, 0.8, 0.9, 1.0, 1.2, 1.4, 1.5, 2.0, 2.5, 3.0, 3.5]
+
         measureConfig.measurement.slots.apFlux = 'base_CircularApertureFlux_12_0'
         measureConfig.measurement.slots.modelFlux = 'modelfit_CModel'
         measureConfig.measurement.slots.psfFlux = 'base_PsfFlux'
-        
+
         self.measureConfig = measureConfig
 
     def setLogger(self, task):
         """
-        Set logger for ``lsst.meas.base.ForcedPhotCoaddTask``.
-        Typically used for debugging.
+        Set logger for the measurement task.
         """
         import logging
         task.log.setLevel(self.log_level)
@@ -344,7 +307,7 @@ class GaapTask(object):
             pool.close()
             pool.join()
             self.bands = "".join(successbands)
-            
+
         else:
             for band in self.bands:
                 self.run(band)
@@ -353,8 +316,21 @@ class GaapTask(object):
         """
         Run ``gaap`` photometry on a single band.
         """
-        
-        measureTask = lsst.meas.base.ForcedPhotCoaddTask(
+        # w_2026_29's ForcedPhotCoaddTask destroys the scarlet model data as it attaches
+        # footprints (removeScarletData=True hardcoded) -- fine in the pipeline where
+        # every band butler.gets its own copy, fatal here where ONE in-memory model is
+        # shared across bands: the first band consumed it and later bands got footprints
+        # only for isolated sources (~16%). Keep the models intact between bands.
+        class _KeepScarlet(ForcedPhotCoaddTask):
+            def _attachScarletFootprints(self, catalog, modelData, exposure, band):
+                from lsst.meas.extensions.scarlet.io import updateCatalogFootprints
+                redistributeImage = exposure if self.config.doConserveFlux else None
+                updateCatalogFootprints(
+                    modelData=modelData, catalog=catalog, band=band,
+                    imageForRedistribution=redistributeImage,
+                    removeScarletData=False, updateFluxColumns=False)
+
+        measureTask = _KeepScarlet(
             refSchema=self.refCat.schema, config=self.measureConfig)
         self.setLogger(measureTask)
         if self.logger is not None:
@@ -364,31 +340,48 @@ class GaapTask(object):
 
         logger.info(
             f'    - Patch {self.patch}: Generating ForcedPhotCoadd catalog for {band} band')
-        
-        # Get rid of parents that will crash the photometry because
-        # Scarlet doesn't deal properly with weird patches in images
-        catalog = measureTask.measurement.generateMeasCat(self.exposures[band], self.refCat, self.refExposure.wcs)
+
+        # Pre-filter parents that will crash because scarlet can't compute the PSF
+        catalog = measureTask.measurement.generateMeasCat(
+            self.exposures[band], self.refCat, self.refExposure.wcs)
         parents = catalog[catalog["parent"] == 0]
         for parent in parents:
             parentId = parent.getId()
             try:
-                self.footprintCatInBand.blends[parentId]   
+                self.footprintCatInBand.blends[parentId]
                 try:
                     position = Point2D(self.footprintCatInBand.blends[parentId].psfCenter)
                     self.exposures[band].getPsf().computeKernelImage(position).array[None, :, :]
                 except:
-                    del self.footprintCatInBand.blends[parentId]   
-
+                    del self.footprintCatInBand.blends[parentId]
             except:
                 continue
 
-        measCat, exposureID = measureTask.generateMeasCat(exposureDataId=self.exposureDataId,
-                                                        exposure=self.exposures[band],
-                                                        refCat=self.refCat,
-                                                        refCatInBand=self.refCatInBand,
-                                                        refWcs=self.refExposure.wcs,
-                                                        idPackerName='tract_patch',
-                                                        footprintData=self.footprintCatInBand)
+        measCat, exposureID = measureTask.generateMeasCat(
+            dataId=self.exposureDataId,
+            exposure=self.exposures[band],
+            refCat=self.refCat,
+            refCatInBand=self.refCatInBand,
+            refWcs=self.refExposure.wcs,
+            footprintData=self.footprintCatInBand,
+        )
+        # Sources whose blends were pre-filtered above (PSF not computable in this
+        # band) come out of generateMeasCat with footprint=None. w_2026_29's
+        # NoiseReplacer can neither take None (AttributeError) nor empty footprints
+        # (it drops them from its id map and a child's parent-chain walk then
+        # KeyErrors). Deletions are whole-blend, so drop those FAMILIES entirely --
+        # from measCat AND the band's refCat view, keeping the two 1:1 as
+        # ForcedMeasurementTask requires. Other bands are unaffected (self.refCat
+        # itself is never modified).
+        import numpy as _np
+        _good = _np.array([_s.getFootprint() is not None for _s in measCat], dtype=bool)
+        refCatBand = self.refCat
+        if not _good.all():
+            logger.info(f'    - Patch {self.patch}: {band} band: dropping '
+                        f'{int((~_good).sum())} sources from PSF-filtered blends')
+            measCat = measCat.subset(_good).copy(deep=True)
+            refCatBand = self.refCat.subset(_good).copy(deep=True)
+
         logger.info(
             f'    - Patch {self.patch}: Running ForcedPhotCoaddTask on {band} band')
         print(
@@ -396,7 +389,7 @@ class GaapTask(object):
         t1 = time.time()
         measureTask.run(measCat,
                         self.exposures[band],
-                        refCat=self.refCat,
+                        refCat=refCatBand,
                         refWcs=self.refExposure.wcs,
                         exposureId=exposureID)
         t2 = time.time()
@@ -406,58 +399,71 @@ class GaapTask(object):
             f"# Finished the GAaP measureTask for band {band} in %.2f seconds." % (t2 - t1))
         self.forcedSrcCats[band] = measCat
         return(band)
-        
+
     def writeObjectTable(self):
         """
-        This step turns the ``measCat`` (which is effectively ``deepCoadd_forced_src``) into a ``deepCoadd_obj`` table, 
-        where measurements of all filters are merged into one table. It returns a ``pandas.DataFrame``.
-
-        References
-        ----------
-        https://github.com/lsst/pipe_tasks/blob/eee7ff78d7d7b7bcbdcc59fce9cbef2d184e5a8c/python/lsst/pipe/tasks/postprocess.py
+        Merge per-band forced photometry catalogs into a multi-band object table.
+        Returns a pandas DataFrame with a 3-level MultiIndex (dataset, band, column).
         """
         writeTask = WriteObjectTableTask()
         catalogs = {}
         for band in self.bands:
-            catalogs[band] = {'forced_src': self.forcedSrcCats[band],
-                              'ref': SourceCatalog(),  # empty
-                              'meas': SourceCatalog()  # empty
-                              }
+            catalogs[band] = {
+                'forced_src': self.forcedSrcCats[band],
+                # Serve forced_src data for meas-based functors since we have no separate meas catalog
+                'meas': self.forcedSrcCats[band],
+            }
         self.deepCoadd_obj = writeTask.run(catalogs, self.tract, self.patch)
-        print(self.logger)
         if self.logger is not None:
             self.logger.info(
                 f'    - Patch {self.patch}: Finished WriteObjectTableTask')
 
     def transformObjectCatalog(self, functorFile=None):
         """
-        Produce a flattened Object Table, in the same format of ``lsstpipe`` output ``objectTable``.
-        The mapping between ``deepCoadd_obj`` and ``objectTable`` is specified in a functor file.
-        The default functor file is ``'$PIPE_TASKS_DIR/schemas/Object.yaml'``. However, it doesn't
-        contain customized ``gaap`` apertures. So I modified the original functor file and put it in
-        ``scripts/hsc_gaap/Object.yaml``.
+        Produce a flattened Object Table using functor transformations.
 
         Parameters
         ----------
         functorFile : str.
-            If not specified, use the default functor file.
-
-        References
-        ----------
-        https://github.com/lsst/pipe_tasks/blob/eee7ff78d7d7b7bcbdcc59fce9cbef2d184e5a8c/python/lsst/pipe/tasks/postprocess.py
+            Path to a YAML functor file. If not specified, use the LSST default.
         """
         import warnings
         warnings.filterwarnings("ignore")
-        from contextlib import suppress
 
-        parq = MultilevelParquetTable(dataFrame=self.deepCoadd_obj)
+        # Checkpoint for offline transform debugging (cheap vs re-measuring): the
+        # GAAP_DEBUG_DUMP env var names a pickle to dump (deepCoadd_obj, refCat) into.
+        import os as _os, pickle as _pickle
+        if _os.environ.get("GAAP_DEBUG_DUMP"):
+            with open(_os.environ["GAAP_DEBUG_DUMP"], "wb") as _fh:
+                _pickle.dump({"deepCoadd_obj": self.deepCoadd_obj,
+                              "refCat": self.refCat.asAstropy().to_pandas()}, _fh)
+
+        handle = InMemoryDatasetHandle(self.deepCoadd_obj, storageClass="DataFrame")
+        # Pass the reference catalog for ref-based columns (detect_isPrimary, etc.)
+        ref_handle = InMemoryDatasetHandle(self.refCat)
+        # Provide empty handles for multiband datasets not available in standalone mode
+        empty_handle = InMemoryDatasetHandle(pd.DataFrame())
+
         transConfig = TransformObjectCatalogConfig()
         if functorFile is not None:
             transConfig.functorFile = functorFile
-        with suppress(NotImplementedError):
-            transTask = TransformObjectCatalogTask(config=transConfig)
-            transTask.log.setLevel('FATAL')
-            self.objectTable = transTask.run(parq)
+
+        # w_2026_29's task transforms EVERY dataset in datasets_multiband and crashes on
+        # ones with no functors (CompositeFunctor({}) -> 'No objects to concatenate').
+        # We produce no epoch/multiprofit tables, so restrict to the ref dataset only.
+        class _TransformRefOnly(TransformObjectCatalogTask):
+            datasets_multiband = ("ref",)
+
+        transTask = _TransformRefOnly(config=transConfig)
+        transTask.log.setLevel('FATAL')
+
+        result = transTask.run(
+            handle=handle,
+            funcs=transTask.funcs,
+            dataId={'tract': self.tract, 'patch': self.patch},
+            handle_ref=ref_handle,
+        )
+        self.objectTable = result.outputCatalog
 
         if self.logger is not None:
             self.logger.info(
@@ -465,20 +471,14 @@ class GaapTask(object):
 
     def saveObjectTable(self):
         """
-        Save the ``objectTable`` to a parquet file.
-
-        Parameters
-        ----------
-        fileName : str
-            If not specified, use the default file name.
+        Save the ``objectTable`` to a FITS file.
         """
-        self.outCat = Table.from_pandas(self.objectTable, index='objectId')
+        self.outCat = QTable(self.objectTable)
         self.outCatDir = os.path.join(self.repo, 'S20A', 'gaapTable',
                                       str(self.tract), str(
                                           self.patch_old))
         self.outCatFileName = os.path.join(self.outCatDir,
                                            f'objectTable_{self.tract}_{self.patch_old}_{self.hsc_type}.fits')
-        self.outCat = QTable(self.outCat)
         if not os.path.isdir(self.outCatDir):
             os.makedirs(self.outCatDir)
         self.outCat.write(self.outCatFileName, overwrite=True)
@@ -496,7 +496,7 @@ def consolidateObjectTables(patches, tract=9813, hsc_type='S20A', repo='/project
     ----------
     patches : list of int.
         List of patches, in modern format. If given an empty list, all Merian-reduced patches
-        in the tract are used. 
+        in the tract are used.
     tract : int.
         Tract number.
     hsc_type : str.
@@ -506,7 +506,7 @@ def consolidateObjectTables(patches, tract=9813, hsc_type='S20A', repo='/project
 
     if len(patches) == 0:
 
-        output_collection = "DECam/runs/merian/dr1_wide"
+        output_collection = "DECam/runs/merian_dr2/cosmos_test_step3_retry_makeup_4"
         skymap = "hsc_rings_v1"
         patches = findReducedPatches(tract, band="N708", output_collection=output_collection, skymap=skymap)
 
@@ -521,7 +521,8 @@ def consolidateObjectTables(patches, tract=9813, hsc_type='S20A', repo='/project
     return vstack(cats)
 
 
-def consolidateMerianCats(patches, tract=9813, collections='DECam/runs/merian/dr1_wide'):
+def consolidateMerianCats(patches, tract=9813, collections='DECam/runs/merian_dr2/cosmos_test_step3_retry_makeup_4',
+                          repo='/scratch/gpfs/MERIAN/repo/main/'):
     """
     Concatenate Merian catalogs in multiple patches.
 
@@ -533,7 +534,10 @@ def consolidateMerianCats(patches, tract=9813, collections='DECam/runs/merian/dr
         Tract number.
     """
     import lsst.daf.butler as dafButler
-    butler = dafButler.Butler('/projects/MERIAN/repo/')
+    # DR2 port fix: the butler repo is a parameter (/projects is not mounted on compute
+    # nodes; the DR2 run lives in /scratch). Callers must pass `collections` -- the
+    # default above is the DR1-era run1 TEST collection kept only for old callers.
+    butler = dafButler.Butler(repo)
 
     cats = []
     for patch in patches:
@@ -546,7 +550,10 @@ def consolidateMerianCats(patches, tract=9813, collections='DECam/runs/merian/dr
             instrument='DECam',
             skymap='hsc_rings_v1',
         )
-        refCat = Table.from_pandas(refCat, index=True)
+        # DR2 port fix: the current stack serves objectTable as an astropy Table
+        # (ArrowAstropy); the DR1-era repo served a pandas DataFrame indexed by objectId.
+        if not isinstance(refCat, Table):
+            refCat = Table.from_pandas(refCat, index=True)
         cats.append(refCat)
     return vstack(cats)
 
